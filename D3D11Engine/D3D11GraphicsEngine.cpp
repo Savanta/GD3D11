@@ -5515,6 +5515,11 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
     // white texture, which decodes to a flat normal and therefore to zero relief - no flag needed.
     ID3D11ShaderResourceView* boundRelief = nullptr;
     float boundReliefMode = -1.0f;
+    // GD3D11_TESSDEBUG=1 names the material behind every tessellated range and says which relief source the
+    // draw picked. Without it, "relief does nothing on this wall" is a guess about which texture the surface
+    // uses; with it the log answers directly, once per (texture, mode) pair.
+    static const bool tessDebug = std::getenv( "GD3D11_TESSDEBUG" ) != nullptr;
+    static std::unordered_set<std::string> tessDebugLogged;
     const auto drawWorldRange = [this, tessActive, &tessRanges, &boundRelief, &boundReliefMode, &tp]( const MeshDrawRange& range ) {
         const unsigned int offset = range.Mesh->BaseIndexLocation + range.IndexOffset;
         if ( tessActive && range.IndexCount % 3 == 0 ) {
@@ -5538,6 +5543,17 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
             }
             if ( !relief ) {
                 relief = GetWhiteTexture()->GetShaderResourceView().Get();
+            }
+            if ( tessDebug ) {
+                // One line per texture+mode, capped: a world draws thousands of ranges and the point is the
+                // set of materials, not the per-frame flood.
+                const std::string texName = ( range.Key.Texture && range.Key.Texture->GetSurface() )
+                    ? range.Key.Texture->GetSurface()->GetTextureName() : std::string( "<brak>" );
+                const std::string key = texName + "|" + std::to_string( static_cast<int>( reliefMode ) );
+                if ( tessDebugLogged.size() < 400 && tessDebugLogged.insert( key ).second ) {
+                    Logging::Inf( "TessDebug: '{}' relief mode {} ({} triangles in range)",
+                        texName, static_cast<int>( reliefMode ), range.IndexCount / 3 );
+                }
             }
             if ( relief != boundRelief ) {
                 GetContext()->DSSetShaderResources( 0, 1, &relief );
