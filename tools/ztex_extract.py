@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
-"""Convert Gothic `ZTEX` textures (as stored in .vdf archives) to uncompressed DDS.
+"""Decode Gothic GOTHIC ZTEX textures to DDS, without the game.
 
-Why: the archives hold `.TEX` entries that start with the magic `ZTEX` - a 32-byte header and then a
-raw BC1/BC3 mip chain, no compression wrapper (measured: a 1024x1024 BC1 texture with 10 mip levels
-occupies 699044 B of payload, which is exactly the block sum). Nothing in the game or in Wine is needed
-to read them, so textures can be processed on a box where the world will not load.
+Header (36 bytes, little endian):
+    0  "ZTEX"
+    4  version (0)
+    8  format code
+   12  width           (the full-resolution level)
+   16  height
+   20  mip count
+   24  reference width
+   28  reference height
+   32  average colour (4 bytes)
+   36  payload - block data, smallest mip first
 
-Output is RGBA8/BGRA8 uncompressed because that is what both consumers want: Marigold takes pixels and
-GD3D11's normal-map path decodes `.xyz*2-1` from an uncompressed texture.
+The format code is not stable across the game/mod builds (7, 8, 9, 10, 16 and 32 all occur), so the
+block kind is taken from the payload size instead: a BC1 chain is w*h/2 for the top level (8 bytes per
+4x4 block), BC3 is w*h, RGBA8 is w*h*4. A file that stores only the top mip matches the same numbers
+divided by the chain factor, so both layouts are accepted.
 
-Usage:
-    ztex_extract.py <input-dir-or-file> <out-dir> [--limit N] [--match SUBSTR]
+An earlier version of this tool read the mip count as the format, took the format from +20 and started
+the payload at +32; it "worked" only when the mip count happened to be 8/16/32 and produced noise for
+everything else.
 """
-
 import argparse
+import math
 import pathlib
 import struct
 import sys
@@ -21,105 +31,143 @@ import sys
 import numpy as np
 
 MAGIC = b"ZTEX"
-HEADER = 32
-# format field -> (kind, bytes per 4x4 block or bytes per pixel)
-FORMATS = {8: ("BC1", 8), 16: ("BC3", 16), 32: ("RGBA8", 4)}
+HEADER = 36
+
+
+def level_dims(width, height, mips):
+    out = []
+    w, h = width, height
+    for _ in range(max(mips, 1)):
+        out.append((max(w, 1), max(h, 1)))
+        w, h = max(w // 2, 1), max(h // 2, 1)
+    return out
+
+
+def expected_sizes(width, height, mips):
+    """Payload size per block kind and layout, for the whole chain and for the top mip alone."""
+    dims = level_dims(width, height, mips)
+    bc1_chain = sum(math.ceil(w / 4) * math.ceil(h / 4) * 8 for w, h in dims)
+    bc3_chain = sum(math.ceil(w / 4) * math.ceil(h / 4) * 16 for w, h in dims)
+    rgba_chain = sum(w * h * 4 for w, h in dims)
+    bc1_top = math.ceil(width / 4) * math.ceil(height / 4) * 8
+    bc3_top = math.ceil(width / 4) * math.ceil(height / 4) * 16
+    rgba_top = width * height * 4
+    return {
+        ("BC1", "chain"): bc1_chain,
+        ("BC3", "chain"): bc3_chain,
+        ("RGBA8", "chain"): rgba_chain,
+        ("BC1", "top"): bc1_top,
+        ("BC3", "top"): bc3_top,
+        ("RGBA8", "top"): rgba_top,
+    }
 
 
 def parse_ztex(blob: bytes):
     if not blob.startswith(MAGIC):
         raise ValueError("not a ZTEX texture")
-    mips, width, height, fmt = struct.unpack_from("<IIII", blob, 8)
-    if fmt not in FORMATS:
-        raise ValueError(f"nieznany format {fmt}")
-    kind, unit = FORMATS[fmt]
-    return kind, width, height, max(mips, 1), unit, blob[HEADER:]
+    fmt, width, height, mips = struct.unpack_from("<IIII", blob, 8)
+    raw = blob[HEADER:]
+    mips = max(mips, 1)
+    sizes = expected_sizes(width, height, mips)
+    # 16 bytes of slack: some builds align the payload.
+    best = min(sizes.items(), key=lambda kv: abs(kv[1] - len(raw)))
+    if abs(best[1] - len(raw)) > 16:
+        raise ValueError(
+            "payload %d B nie pasuje do zadnego ukladu %dx%d/%d mips (format %d)"
+            % (len(raw), width, height, mips, fmt))
+    (kind, layout) = best[0]
+    # The chain is SMALLEST FIRST - lib/ZenKit/src/Texture.cc, the vendored reference implementation
+    # of this container: 1x1, 2x2, ... width x height. Level 0 is therefore the LAST block run, and a
+    # reader that starts at the payload's first byte decodes small mips as if they were the wall.
+    # Do not decide this by eye or by colour count: both ends of a wall texture look like masonry, and
+    # noise has the most unique colours of all. The header offset is 36 (not 40, not 32): reading at
+    # 40 is what produces pure colour noise.
+    unit = 8 if kind == "BC1" else (16 if kind == "BC3" else 4)
+    top = (math.ceil(width / 4) * math.ceil(height / 4) * unit) if kind != "RGBA8" else width * height * 4
+    payload = raw[len(raw) - top:] if len(raw) >= top else raw
+    return kind, width, height, mips, layout, payload, fmt
 
 
-def dds_header(width: int, height: int, mips: int) -> bytes:
-    flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x20000 | 0x8       # caps|height|width|pixfmt|mipmapcount|pitch
-    caps = 0x1000 | 0x8 | 0x400000                          # texture|complex|mipmap
+def dds_header(width: int, height: int) -> bytes:
+    flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x8       # caps|height|width|pixfmt|pitch
+    caps = 0x1000
     pf = struct.pack("<IIIIIIII", 32, 0x41, 0, 32, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000)
-    return (b"DDS " + struct.pack("<IIIIIII", 124, flags, height, width, width * 4, 0, mips)
+    return (b"DDS " + struct.pack("<IIIIIII", 124, flags, height, width, width * 4, 0, 1)
             + b"\0" * 44 + pf + struct.pack("<IIIII", caps, 0, 0, 0, 0))
 
 
 def _expand565(c: np.ndarray) -> np.ndarray:
-    r = ((c >> 11) & 0x1F).astype(np.uint32) * 255 // 31
-    g = ((c >> 5) & 0x3F).astype(np.uint32) * 255 // 63
-    b = (c & 0x1F).astype(np.uint32) * 255 // 31
-    return np.stack([r, g, b], axis=-1)
+    r = ((c >> 11) & 0x1F) * 255 // 31
+    g = ((c >> 5) & 0x3F) * 255 // 63
+    b = (c & 0x1F) * 255 // 31
+    return np.dstack([r, g, b]).astype(np.uint8)
 
 
-def decode_bc1(data: bytes, width: int, height: int) -> np.ndarray:
-    """BC1: 8 B per 4x4 block - two RGB565 endpoints plus 16 two-bit indices, row-major."""
-    bw, bh = max(1, (width + 3) // 4), max(1, (height + 3) // 4)
-    blocks = np.frombuffer(data[:bw * bh * 8], dtype=np.uint8).reshape(bh, bw, 8)
-    c0 = blocks[..., 0:2].copy().view(np.uint16).reshape(bh, bw).astype(np.uint32)
-    c1 = blocks[..., 2:4].copy().view(np.uint16).reshape(bh, bw).astype(np.uint32)
-    e0, e1 = _expand565(c0), _expand565(c1)
-
-    pal = np.empty((bh, bw, 4, 3), dtype=np.uint32)
-    pal[:, :, 0] = e0
-    pal[:, :, 1] = e1
-    pal[:, :, 2] = (2 * e0 + e1) // 3
-    pal[:, :, 3] = (e0 + 2 * e1) // 3
-
-    idx = blocks[..., 4:8].copy().view(np.uint32).reshape(bh, bw)
-    sel = np.stack([(idx >> (2 * i)) & 3 for i in range(16)], axis=-1)      # (bh, bw, 16)
-    chosen = np.take_along_axis(pal, sel[..., None].repeat(3, axis=-1), axis=2)
-    img = chosen.reshape(bh, 4, bw, 4, 3).transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 3)
-    return img[:height, :width].astype(np.uint8)
+def _blocks(payload: bytes, width: int, height: int, stride: int):
+    bw, bh = math.ceil(width / 4), math.ceil(height / 4)
+    need = bw * bh * stride
+    data = np.frombuffer(payload[:need].ljust(need, b"\0"), dtype=np.uint8).reshape(bh, bw, stride)
+    return data, bw, bh
 
 
-def decode_bc3(data: bytes, width: int, height: int) -> np.ndarray:
-    """BC3: 8 B alpha (two endpoints + 16 three-bit indices) then the 8 B BC1 block."""
-    bw, bh = max(1, (width + 3) // 4), max(1, (height + 3) // 4)
-    blocks = np.frombuffer(data[:bw * bh * 16], dtype=np.uint8).reshape(bh, bw, 16)
+def decode_bc1(payload: bytes, width: int, height: int) -> np.ndarray:
+    data, bw, bh = _blocks(payload, width, height, 8)
+    c0 = data[..., 0:2].copy().view("<u2")[..., 0].astype(np.uint32)
+    c1 = data[..., 2:4].copy().view("<u2")[..., 0].astype(np.uint32)
+    idx = np.frombuffer(data[..., 4:8].tobytes(), dtype=np.uint8).reshape(bh, bw, 4)
+    bits = np.unpackbits(idx, axis=2)[..., ::-1].reshape(bh, bw, 16, 2)
+    sel = (bits[..., 0] * 1 + bits[..., 1] * 2).astype(np.uint8)   # 2-bit indices
+    e0, e1 = _expand565(c0).astype(np.int16), _expand565(c1).astype(np.int16)
+    # Two legal modes: c0 > c1 gives four opaque colours, otherwise the third is a 1/2 mix and the
+    # fourth is transparent black. Opaque walls normally use the first, but reading only that one
+    # shifts every gradient on a map authored the other way round.
+    four = np.stack([e0, e1, (2 * e0 + e1) // 3, (e0 + 2 * e1) // 3], axis=2)
+    three = np.stack([e0, e1, (e0 + e1) // 2, np.zeros_like(e0)], axis=2)
+    table = np.where((c0 > c1)[..., None, None], four, three)
+    picked = np.take_along_axis(table, sel[..., None].repeat(3, axis=-1), axis=2)
+    return picked.reshape(bh, 4, bw, 4, 3).transpose(0, 2, 1, 3, 4).reshape(bh * 4, bw * 4, 3)[:height, :width].astype(np.uint8)
 
-    rgb = decode_bc1(blocks[..., 8:].copy().tobytes(), bw * 4, bh * 4)
 
-    a0 = blocks[..., 0].astype(np.uint32)
-    a1 = blocks[..., 1].astype(np.uint32)
-    six = blocks[..., 2:8].astype(np.uint64)
-    packed = (six[..., 0] | (six[..., 1] << 8) | (six[..., 2] << 16)
-              | (six[..., 3] << 24) | (six[..., 4] << 32) | (six[..., 5] << 40))
-    aidx = np.stack([((packed >> (3 * i)) & 7) for i in range(16)], axis=-1)   # (bh, bw, 16)
-
-    a0f, a1f = a0.astype(np.int32), a1.astype(np.int32)
-    eight = np.stack([
-        a0, a1,
-        (6 * a0f + 1 * a1f) // 7, (5 * a0f + 2 * a1f) // 7, (4 * a0f + 3 * a1f) // 7,
-        (3 * a0f + 4 * a1f) // 7, (2 * a0f + 5 * a1f) // 7, (1 * a0f + 6 * a1f) // 7,
-    ], axis=-1).astype(np.uint32)
-    six_step = np.stack([
-        a0, a1,
-        (4 * a0f + 1 * a1f) // 5, (3 * a0f + 2 * a1f) // 5, (2 * a0f + 3 * a1f) // 5,
-        (1 * a0f + 4 * a1f) // 5, np.zeros_like(a0), np.full_like(a0, 255),
-    ], axis=-1).astype(np.uint32)
-    table = np.where((a0 > a1)[..., None], eight, six_step)                   # (bh, bw, 8)
-    alpha = np.take_along_axis(table, aidx, axis=2)
+def decode_bc3(payload: bytes, width: int, height: int) -> np.ndarray:
+    data, bw, bh = _blocks(payload, width, height, 16)
+    a0 = data[..., 0].astype(np.int16)[..., None]
+    a1 = data[..., 1].astype(np.int16)[..., None]
+    aidx = np.frombuffer(data[..., 2:8].tobytes(), dtype=np.uint8).reshape(bh, bw, 6)
+    abits = np.unpackbits(aidx, axis=2)[..., ::-1].reshape(bh, bw, 16, 3)
+    asel = (abits[..., 0] * 1 + abits[..., 1] * 2 + abits[..., 2] * 4).astype(np.int16)
+    # Eight-step interpolation when a0 > a1, six steps + 0/255 when it is not (DXT5 alpha block).
+    eight = np.concatenate(
+        [a0, a1, a0 + (a1 - a0) * np.arange(1, 7, dtype=np.int16) / 7.0], axis=2).astype(np.int16)
+    six = np.concatenate(
+        [a0, a1, a0 + (a1 - a0) * np.arange(1, 5, dtype=np.int16) / 5.0,
+         np.zeros_like(a0), np.full_like(a0, 255)], axis=2).astype(np.int16)
+    atlas = np.where((a0 > a1)[..., None], eight, six)
+    alpha = np.take_along_axis(atlas, asel, axis=2)
     amap = alpha.reshape(bh, 4, bw, 4).transpose(0, 2, 1, 3).reshape(bh * 4, bw * 4)[:height, :width]
-    return np.dstack([rgb[:height, :width], amap]).astype(np.uint8)
+    color = decode_bc1(np.ascontiguousarray(data[..., 8:16]).tobytes(), width, height)
+    return np.dstack([color, amap]).astype(np.uint8)
 
 
 def convert(src: pathlib.Path, outdir: pathlib.Path) -> bool:
     blob = src.read_bytes()
     try:
-        kind, width, height, mips, unit, payload = parse_ztex(blob)
-    except ValueError:
+        kind, width, height, mips, layout, payload, fmt = parse_ztex(blob)
+    except ValueError as exc:
+        print("  %s: %s" % (src.name, exc), file=sys.stderr)
         return False
     if kind == "BC1":
         img = decode_bc1(payload, width, height)
     elif kind == "BC3":
         img = decode_bc3(payload, width, height)
     else:
-        img = np.frombuffer(payload[:width * height * 4], dtype=np.uint8).reshape(height, width, -1)[..., :4]
-    if img.shape[2] == 3:                              # BC1 nie niesie alfy
+        img = np.frombuffer(payload[:width * height * 4].ljust(width * height * 4, b"\0"),
+                            dtype=np.uint8).reshape(height, width, -1)[..., :4]
+    if img.shape[2] == 3:
         img = np.dstack([img, np.full(img.shape[:2] + (1,), 255, np.uint8)])
-    bgra = img[..., [2, 1, 0, 3]]                     # DDS expects BGRA
+    bgra = img[..., [2, 1, 0, 3]]
     outdir.mkdir(parents=True, exist_ok=True)
-    (outdir / (src.stem + ".DDS")).write_bytes(dds_header(width, height, 1) + bgra.tobytes())
+    (outdir / (src.stem + ".DDS")).write_bytes(dds_header(width, height) + bgra.tobytes())
+    print("  %-42s %s %dx%d format %d -> %s.DDS" % (src.name, kind, width, height, fmt, src.stem))
     return True
 
 
@@ -127,21 +175,18 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("src")
     ap.add_argument("outdir")
+    ap.add_argument("--match", default=None)
     ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--match", default="")
-    a = ap.parse_args()
-
-    src = pathlib.Path(a.src)
-    files = [src] if src.is_file() else sorted(
-        p for p in src.rglob("*") if p.is_file() and a.match.lower() in p.name.lower())
-    done = 0
-    for p in files:
-        if convert(p, pathlib.Path(a.outdir)):
-            done += 1
-        if a.limit and done >= a.limit:
-            break
-    print(f"przekonwertowane: {done} z {len(files)}")
-    return 0 if done else 1
+    args = ap.parse_args()
+    src = pathlib.Path(args.src)
+    files = sorted(src.glob("*.TEX")) if src.is_dir() else [src]
+    if args.match:
+        files = [f for f in files if args.match.lower() in f.name.lower()]
+    if args.limit:
+        files = files[:args.limit]
+    done = sum(1 for f in files if convert(f, pathlib.Path(args.outdir)))
+    print("przekonwertowane: %d z %d" % (done, len(files)))
+    return 0 if done == len(files) else 1
 
 
 if __name__ == "__main__":
